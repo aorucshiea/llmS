@@ -4,6 +4,10 @@
 
 A local **multi-line llama.cpp manager and router**. One exe that is a desktop GUI, a resident service, and an OpenAI-compatible local endpoint.
 
+## Download
+
+Prebuilt single-file Windows x64 binary: [Releases](https://github.com/aorucshiea/llmS/releases/latest) — `llmS.exe`, no installer required.
+
 ## Features
 
 - **Model library**: scans GGUF files, quantization/param badges, VRAM estimates, LM Studio-style load dialog
@@ -106,6 +110,10 @@ Tool calling requires a llama.cpp backend with tools support (`--jinja` in the l
 ## 中文
 
 **llmS** 是本地 **llama.cpp 多线路管理器与路由器**。一个 exe 同时是桌面 GUI、常驻服务，以及一个兼容 OpenAI 的本地端点。
+
+## 下载
+
+Windows x64 单文件版本：[Releases](https://github.com/aorucshiea/llmS/releases/latest) —— 直接运行 `llmS.exe`，无需安装。
 
 ## 功能
 

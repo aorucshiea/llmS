@@ -11,6 +11,7 @@ Prebuilt single-file Windows x64 binary: [Releases](https://github.com/aorucshie
 ## Features
 
 - **Model library**: scans GGUF files, quantization/param badges, VRAM estimates, LM Studio-style load dialog
+- **Model download**: search Hugging Face (or the hf-mirror mirror), pick a GGUF file, download with live progress into your model directory
 - **Multiple lines**: register several llama.cpp builds/arg sets, bind models to a line, auto-start backends
 - **Chat**: streaming output, reasoning, image input, send queue, turn navigation, trace view
 - **Tool calling**: plugins and MCP servers provide tools; calls are approved by the user, results are fed back to the model automatically
@@ -19,6 +20,8 @@ Prebuilt single-file Windows x64 binary: [Releases](https://github.com/aorucshie
 - **Workspaces**: project directories own their sessions; sidebar filters by workspace
 - **Server page**: OpenAI-compatible endpoints, built-in web UI, backend logs
 - **Sampling**: full llama.cpp sampling and penalty parameters, custom JSON overrides
+
+![Model download](docs/model_download.png)
 
 ## Build
 
@@ -118,6 +121,7 @@ Windows x64 单文件版本：[Releases](https://github.com/aorucshiea/llmS/rele
 ## 功能
 
 - **模型库**：扫描 GGUF、量化/参数徽章、显存估算、LM Studio 风格加载弹窗
+- **模型下载**：搜索 Hugging Face（或 hf-mirror 镜像），选 GGUF 文件带进度下载到模型目录
 - **多线路**：登记多个 llama.cpp 版本/参数组合，按模型绑定线路，自动拉起后端
 - **对话**：流式输出、思考过程、图片输入、待发送队列、轮次导航、轨迹视图
 - **工具调用**：插件与 MCP 提供工具，模型请求后经审批执行，结果自动回给模型继续

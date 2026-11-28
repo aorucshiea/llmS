@@ -3,6 +3,7 @@
 mod cli;
 mod cli_spec;
 mod config;
+mod download;
 mod gui;
 mod plugin;
 mod proxy;

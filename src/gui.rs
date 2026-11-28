@@ -345,6 +345,33 @@ struct ToolApproval {
 /// 一次对话里最多连续执行的工具轮数，防止模型来回死循环
 const MAX_TOOL_ROUNDS: usize = 8;
 
+const HF_OFFICIAL: &str = "https://huggingface.co";
+const HF_MIRROR: &str = "https://hf-mirror.com";
+
+/// Hugging Face 模型下载弹窗状态
+struct ModelDownload {
+    mirror: bool,
+    query: String,
+    /// relevance / downloads / recent
+    sort: String,
+    hits: Vec<crate::download::Hit>,
+    search_rx: Option<Receiver<Result<Vec<crate::download::Hit>, String>>>,
+    repo: String,
+    files: Vec<crate::download::FileEntry>,
+    files_rx: Option<Receiver<(String, Result<Vec<crate::download::FileEntry>, String>)>>,
+    dl: Option<ActiveDownload>,
+    save_dir: PathBuf,
+    msg: Option<String>,
+}
+
+struct ActiveDownload {
+    dest: PathBuf,
+    part: PathBuf,
+    child: std::process::Child,
+    total: u64,
+    started: std::time::Instant,
+}
+
 /// 待发送队列的一条消息（生成期间用户继续输入时排队）
 struct QueuedMsg {
     text: String,
@@ -612,6 +639,8 @@ pub struct App {
     workspaces: Vec<crate::workspace::Workspace>,
     /// 当前工作区 id，空 = 全部会话
     current_ws: String,
+    /// 模型下载弹窗
+    model_dl: Option<ModelDownload>,
     // 无界面截图模式（用于验证）
     shot_path: Option<String>,
     shot_frames: u32,
@@ -975,6 +1004,7 @@ impl App {
                 "plugins" => page = Page::Plugins,
                 "sched" | "schededit" => page = Page::Automations,
                 "ws" => page = Page::Workspaces,
+                "dl" => page = Page::Library,
                 "params" => page = Page::Library,
                 "stats" => stats_open = true,
                 // 截图验证：模拟点击第 3 轮（消息序号 4）跳转
@@ -1091,6 +1121,7 @@ impl App {
             last_sched_tick: 0.0,
             workspaces: crate::workspace::load(),
             current_ws: String::new(),
+            model_dl: None,
             shot_path: std::env::var("LLAMALINE_SHOT").ok(),
             shot_frames: 0,
             shot_taken: false,
@@ -1317,6 +1348,31 @@ impl App {
                 if v == "schededit" {
                     app.sched_editor = Some(SchedEditor::from_schedule(&app.schedules[1]));
                 }
+            }
+        }
+        // 截图验证：模型下载弹窗
+        if std::env::var("LLAMALINE_SHOT_PAGE").ok().as_deref() == Some("dl") {
+            app.open_model_download();
+            if let Some(d) = app.model_dl.as_mut() {
+                d.query = "qwen2.5 7b".into();
+                d.hits = vec![
+                    crate::download::Hit {
+                        id: "bartowski/Qwen2.5-7B-Instruct-GGUF".into(),
+                        downloads: 128_430,
+                        updated: "2026-11-20".into(),
+                    },
+                    crate::download::Hit {
+                        id: "unsloth/Qwen2.5-7B-Instruct-GGUF".into(),
+                        downloads: 82_119,
+                        updated: "2026-11-18".into(),
+                    },
+                    crate::download::Hit {
+                        id: "TheBloke/Qwen2.5-7B-Instruct-GGUF".into(),
+                        downloads: 51_002,
+                        updated: "2026-10-02".into(),
+                    },
+                ];
+                d.msg = Some("找到 3 个 GGUF 仓库".into());
             }
         }
         // 截图验证：工作区页
@@ -5350,6 +5406,9 @@ impl App {
                 if pill_button(ui, p, "刷新").clicked() {
                     self.reload();
                 }
+                if pill_button(ui, p, "下载模型…").clicked() {
+                    self.open_model_download();
+                }
             });
         });
         ui.add_space(14.0);
@@ -7107,6 +7166,425 @@ impl App {
                 }
                 ui.add_space(24.0);
             });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 模型下载（Hugging Face / hf-mirror）
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn open_model_download(&mut self) {
+        let save_dir = self
+            .cfg
+            .model_dirs
+            .first()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::config::home().join("models"));
+        let _ = std::fs::create_dir_all(&save_dir);
+        self.model_dl = Some(ModelDownload {
+            mirror: true,
+            query: String::new(),
+            sort: "relevance".into(),
+            hits: Vec::new(),
+            search_rx: None,
+            repo: String::new(),
+            files: Vec::new(),
+            files_rx: None,
+            dl: None,
+            save_dir,
+            msg: None,
+        });
+    }
+
+    fn start_model_search(&mut self) {
+        let Some(d) = self.model_dl.as_mut() else {
+            return;
+        };
+        let q = d.query.trim().to_string();
+        if q.is_empty() {
+            d.msg = Some("先输入模型名，例如 qwen2.5 7b".into());
+            return;
+        }
+        let base = if d.mirror { HF_MIRROR } else { HF_OFFICIAL };
+        let url = crate::download::search_url(base, &q, &d.sort);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let r = crate::download::curl_get(&url, 30)
+                .and_then(|body| crate::download::parse_search(&body));
+            let _ = tx.send(r);
+        });
+        d.search_rx = Some(rx);
+        d.hits.clear();
+        d.msg = Some("正在搜索…".into());
+    }
+
+    fn start_files_fetch(&mut self, repo: String) {
+        let Some(d) = self.model_dl.as_mut() else {
+            return;
+        };
+        let base = if d.mirror { HF_MIRROR } else { HF_OFFICIAL };
+        let url = crate::download::files_url(base, &repo);
+        let fallback = format!("{base}/api/models/{repo}");
+        let (tx, rx) = channel();
+        let repo2 = repo.clone();
+        std::thread::spawn(move || {
+            let mut r = crate::download::curl_get(&url, 30)
+                .and_then(|body| crate::download::parse_files(&body));
+            // 部分镜像不支持 ?blobs=true，退回普通详情
+            if r.is_err() {
+                if let Ok(body) = crate::download::curl_get(&fallback, 30) {
+                    if let Ok(files) = crate::download::parse_files(&body) {
+                        r = Ok(files);
+                    }
+                }
+            }
+            let _ = tx.send((repo2, r));
+        });
+        d.repo = repo;
+        d.files.clear();
+        d.files_rx = Some(rx);
+        d.msg = Some("正在读取仓库文件…".into());
+    }
+
+    fn start_model_download(&mut self, file: String, size: u64) {
+        let Some(d) = self.model_dl.as_mut() else {
+            return;
+        };
+        if d.dl.is_some() {
+            d.msg = Some("已有一个下载在进行".into());
+            return;
+        }
+        let base = if d.mirror { HF_MIRROR } else { HF_OFFICIAL };
+        let url = crate::download::download_url(base, &d.repo, &file);
+        let name = crate::download::safe_name(&file);
+        let dest = crate::download::unique_path(&d.save_dir, &name);
+        let part = d.save_dir.join(format!("{name}.part"));
+        if let Some(parent) = part.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match crate::download::spawn_download(&url, &part) {
+            Ok(child) => {
+                d.dl = Some(ActiveDownload {
+                    dest: dest.clone(),
+                    part,
+                    child,
+                    total: size,
+                    started: std::time::Instant::now(),
+                });
+                d.msg = Some(format!("正在下载 {} → {}", name, dest.display()));
+            }
+            Err(e) => d.msg = Some(e),
+        }
+    }
+
+    fn cancel_model_download(&mut self) {
+        let Some(d) = self.model_dl.as_mut() else {
+            return;
+        };
+        if let Some(mut dl) = d.dl.take() {
+            let _ = dl.child.kill();
+            let _ = dl.child.wait();
+            let _ = std::fs::remove_file(&dl.part);
+            d.msg = Some("已取消下载".into());
+        }
+    }
+
+    fn poll_model_download(&mut self) {
+        let mut done: Option<(bool, String)> = None;
+        {
+            let Some(d) = self.model_dl.as_mut() else {
+                return;
+            };
+            if let Some(rx) = d.search_rx.take() {
+                match rx.try_recv() {
+                    Ok(Ok(hits)) => {
+                        d.msg = Some(format!("找到 {} 个 GGUF 仓库", hits.len()));
+                        d.hits = hits;
+                    }
+                    Ok(Err(e)) => d.msg = Some(e),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => d.search_rx = Some(rx),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        d.msg = Some("搜索线程异常退出".into());
+                    }
+                }
+            }
+            if let Some(rx) = d.files_rx.take() {
+                match rx.try_recv() {
+                    Ok((repo, Ok(files))) => {
+                        if repo == d.repo {
+                            d.msg = Some(format!("{} 个 GGUF 文件", files.len()));
+                            d.files = files;
+                        }
+                    }
+                    Ok((_, Err(e))) => d.msg = Some(e),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => d.files_rx = Some(rx),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        d.msg = Some("读取仓库线程异常退出".into());
+                    }
+                }
+            }
+            if let Some(dl) = d.dl.as_mut() {
+                match dl.child.try_wait() {
+                    Ok(Some(st)) => {
+                        if st.success() {
+                            let _ = std::fs::rename(&dl.part, &dl.dest);
+                            done = Some((true, format!("已下载：{}", dl.dest.display())));
+                        } else {
+                            let _ = std::fs::remove_file(&dl.part);
+                            done = Some((
+                                false,
+                                format!("下载失败（curl 退出码 {}）", st.code().unwrap_or(-1)),
+                            ));
+                        }
+                        d.dl = None;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        done = Some((false, format!("下载进程异常：{e}")));
+                        d.dl = None;
+                    }
+                }
+            }
+            if let Some((ok, msg)) = &done {
+                let _ = ok;
+                d.msg = Some(msg.clone());
+            }
+        }
+        if let Some((ok, _)) = done {
+            if ok {
+                self.reload();
+            }
+        }
+    }
+
+    fn model_download_ui(&mut self, ctx: &egui::Context, p: &Pal) {
+        let Some(mut d) = self.model_dl.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut do_search = false;
+        let mut back = false;
+        let mut open_repo: Option<String> = None;
+        let mut start_file: Option<(String, u64)> = None;
+        let mut cancel_dl = false;
+
+        egui::Window::new("下载模型")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(660.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.query)
+                            .desired_width(300.0)
+                            .hint_text("在 Hugging Face 上搜索 GGUF，例如 qwen2.5 7b"),
+                    );
+                    if pill_button(ui, p, "搜索").clicked() {
+                        do_search = true;
+                    }
+                    ui.checkbox(&mut d.mirror, "镜像");
+                    egui::ComboBox::from_id_salt("dl_sort")
+                        .width(110.0)
+                        .selected_text(match d.sort.as_str() {
+                            "downloads" => "最多下载",
+                            "recent" => "最近更新",
+                            _ => "最佳匹配",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (k, label) in [
+                                ("relevance", "最佳匹配"),
+                                ("downloads", "最多下载"),
+                                ("recent", "最近更新"),
+                            ] {
+                                ui.selectable_value(&mut d.sort, k.to_string(), label);
+                            }
+                        });
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "下载目录：{}{}",
+                        d.save_dir.display(),
+                        if d.mirror {
+                            "  ·  使用镜像 hf-mirror.com"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .size(10.5)
+                    .color(p.dim),
+                );
+                if let Some(msg) = &d.msg {
+                    ui.label(RichText::new(msg).size(11.0).color(p.warning));
+                }
+                if let Some(dl) = &d.dl {
+                    let got = std::fs::metadata(&dl.part).map(|m| m.len()).unwrap_or(0);
+                    let frac = if dl.total > 0 {
+                        (got as f32 / dl.total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let secs = dl.started.elapsed().as_secs_f64().max(0.1);
+                    let speed = got as f64 / 1024.0 / 1024.0 / secs;
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::ProgressBar::new(frac).desired_width(460.0).text(format!(
+                                "{} / {} · {:.1} MB/s",
+                                crate::download::human(got),
+                                crate::download::human(dl.total),
+                                speed
+                            )),
+                        );
+                        if pill_button(ui, p, "取消下载").clicked() {
+                            cancel_dl = true;
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+
+                if !d.repo.is_empty() {
+                    ui.horizontal(|ui| {
+                        if pill_button(ui, p, "返回搜索").clicked() {
+                            back = true;
+                        }
+                        ui.label(
+                            RichText::new(&d.repo)
+                                .size(12.5)
+                                .color(p.soft)
+                                .family(FontFamily::Monospace),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("dl_files")
+                        .max_height(320.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if d.files.is_empty() {
+                                ui.label(
+                                    RichText::new(if d.files_rx.is_some() {
+                                        "正在读取文件列表…"
+                                    } else {
+                                        "这个仓库里没有 .gguf 文件"
+                                    })
+                                    .size(11.5)
+                                    .color(p.dim),
+                                );
+                            }
+                            for f in &d.files {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(theme::truncate(&f.name, 58))
+                                            .size(12.0)
+                                            .family(FontFamily::Monospace)
+                                            .color(p.text),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if pill_button(ui, p, "下载").clicked() {
+                                                start_file = Some((f.name.clone(), f.size));
+                                            }
+                                            ui.label(
+                                                RichText::new(crate::download::human(f.size))
+                                                    .size(11.0)
+                                                    .color(p.dim),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("dl_hits")
+                        .max_height(360.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if d.hits.is_empty() {
+                                ui.label(
+                                    RichText::new(if d.search_rx.is_some() {
+                                        "正在搜索…"
+                                    } else {
+                                        "输入关键词搜索 GGUF 仓库；国内建议勾选「镜像」。"
+                                    })
+                                    .size(11.5)
+                                    .color(p.dim),
+                                );
+                            }
+                            let items: Vec<crate::download::Hit> = d.hits.clone();
+                            for h in items {
+                                egui::Frame::new()
+                                    .fill(p.raised)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(theme::truncate(&h.id, 64))
+                                                        .size(12.5)
+                                                        .color(p.text),
+                                                );
+                                                let meta = format!(
+                                                    "下载 {}  ·  {}",
+                                                    h.downloads,
+                                                    if h.updated.is_empty() {
+                                                        "更新时间未知"
+                                                    } else {
+                                                        &h.updated
+                                                    }
+                                                );
+                                                ui.label(
+                                                    RichText::new(meta).size(10.5).color(p.dim),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if pill_button(ui, p, "查看文件").clicked() {
+                                                        open_repo = Some(h.id.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+            });
+
+        if !open {
+            if let Some(dl) = d.dl.as_mut() {
+                let _ = dl.child.kill();
+                let _ = dl.child.wait();
+                let _ = std::fs::remove_file(&dl.part);
+            }
+            return;
+        }
+        self.model_dl = Some(d);
+        if back {
+            if let Some(d) = self.model_dl.as_mut() {
+                d.repo.clear();
+                d.files.clear();
+                d.files_rx = None;
+                d.msg = None;
+            }
+        }
+        if do_search {
+            self.start_model_search();
+        }
+        if let Some(repo) = open_repo {
+            self.start_files_fetch(repo);
+        }
+        if let Some((file, size)) = start_file {
+            self.start_model_download(file, size);
+        }
+        if cancel_dl {
+            self.cancel_model_download();
+        }
     }
 }
 
@@ -10760,6 +11238,7 @@ impl eframe::App for App {
         self.poll_plugins();
         self.poll_tools();
         self.poll_tool_run(ctx);
+        self.poll_model_download();
         self.tick_schedules(ctx.input(|i| i.time));
 
         // 截图模式：给验证脚本用。等界面画稳后抓一帧，然后自己退出。
@@ -10936,6 +11415,7 @@ impl eframe::App for App {
         self.error_panel_ui(ctx, &p);
         self.tool_approval_ui(ctx, &p);
         self.sched_editor_ui(ctx, &p);
+        self.model_download_ui(ctx, &p);
         self.toast_ui(ctx, &p);
         self.preview_ui(ctx, &p);
         self.drop_overlay(ctx, &p);
@@ -10945,6 +11425,14 @@ impl eframe::App for App {
         }
         if self.schedules.iter().any(|s| s.enabled) {
             ctx.request_repaint_after(Duration::from_secs(20));
+        }
+        if self
+            .model_dl
+            .as_ref()
+            .map(|d| d.dl.is_some() || d.search_rx.is_some() || d.files_rx.is_some())
+            .unwrap_or(false)
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 }

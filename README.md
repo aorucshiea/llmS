@@ -1,4 +1,4 @@
-# llmS（llamaline）
+# llmS
 
 本地 **llama.cpp 多线路管理器与路由器**。一个 exe 同时是桌面 GUI、常驻服务，以及一个兼容 OpenAI 的本地端点。
 

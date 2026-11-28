@@ -8,6 +8,7 @@ mod plugin;
 mod proxy;
 mod runner;
 mod scan;
+mod schedule;
 mod server;
 mod theme;
 mod tool;

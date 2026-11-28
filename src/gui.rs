@@ -366,6 +366,57 @@ enum Page {
     Library,
     Server,
     Plugins,
+    Automations,
+}
+
+/// 自动化任务编辑器
+#[derive(Clone)]
+struct SchedEditor {
+    original: Option<String>,
+    name: String,
+    prompt: String,
+    model: String,
+    kind: String,
+    minutes: u32,
+    hour: u32,
+    minute: u32,
+    weekday: u32,
+    cron: String,
+    at: String,
+}
+
+impl SchedEditor {
+    fn blank() -> Self {
+        SchedEditor {
+            original: None,
+            name: String::new(),
+            prompt: String::new(),
+            model: String::new(),
+            kind: "daily".into(),
+            minutes: 30,
+            hour: 9,
+            minute: 0,
+            weekday: 0,
+            cron: "0 9 * * *".into(),
+            at: String::new(),
+        }
+    }
+
+    fn from_schedule(s: &crate::schedule::Schedule) -> Self {
+        SchedEditor {
+            original: Some(s.id.clone()),
+            name: s.name.clone(),
+            prompt: s.prompt.clone(),
+            model: s.model.clone(),
+            kind: s.timing.kind.clone(),
+            minutes: s.timing.minutes,
+            hour: s.timing.hour,
+            minute: s.timing.minute,
+            weekday: s.timing.weekday,
+            cron: s.timing.cron.clone(),
+            at: s.timing.at.clone(),
+        }
+    }
 }
 
 /// 聊天主区视图：对话 / 轨迹（DSH 式双视图）
@@ -545,6 +596,14 @@ pub struct App {
     tool_approval: Option<ToolApproval>,
     /// 后台执行中的工具：(会话 id, 模型 id, 结果)
     tool_run_rx: Option<(String, String, Receiver<Vec<Result<String, String>>>)>,
+    /// 自动化任务
+    schedules: Vec<crate::schedule::Schedule>,
+    /// 任务编辑器（新建/编辑）
+    sched_editor: Option<SchedEditor>,
+    /// 展开运行历史的任务 id
+    sched_history_open: Option<String>,
+    /// 上次调度检查的 UI 时间
+    last_sched_tick: f64,
     // 无界面截图模式（用于验证）
     shot_path: Option<String>,
     shot_frames: u32,
@@ -906,6 +965,7 @@ impl App {
                 "library" => page = Page::Library,
                 "server" => page = Page::Server,
                 "plugins" => page = Page::Plugins,
+                "sched" | "schededit" => page = Page::Automations,
                 "params" => page = Page::Library,
                 "stats" => stats_open = true,
                 // 截图验证：模拟点击第 3 轮（消息序号 4）跳转
@@ -1016,6 +1076,10 @@ impl App {
             tool_round: 0,
             tool_approval: None,
             tool_run_rx: None,
+            schedules: crate::schedule::load(),
+            sched_editor: None,
+            sched_history_open: None,
+            last_sched_tick: 0.0,
             shot_path: std::env::var("LLAMALINE_SHOT").ok(),
             shot_frames: 0,
             shot_taken: false,
@@ -1178,6 +1242,69 @@ impl App {
                             },
                         ],
                     });
+                }
+            }
+        }
+        // 截图验证：自动化任务页
+        if let Ok(v) = std::env::var("LLAMALINE_SHOT_PAGE") {
+            if v == "sched" || v == "schededit" {
+                let ms = theme::now_ms();
+                app.schedules = vec![
+                    crate::schedule::Schedule {
+                        id: "s1".into(),
+                        name: "每日晨报".into(),
+                        prompt: "总结我今天的日程，并给出三条优先事项。".into(),
+                        model: String::new(),
+                        enabled: true,
+                        timing: crate::schedule::Timing {
+                            kind: "daily".into(),
+                            hour: 9,
+                            minute: 0,
+                            ..Default::default()
+                        },
+                        last_run: ms - 3_600_000,
+                        last_key: String::new(),
+                        history: vec![crate::schedule::RunRec {
+                            at: ms - 3_600_000,
+                            ok: true,
+                            note: "按计划触发".into(),
+                        }],
+                    },
+                    crate::schedule::Schedule {
+                        id: "s2".into(),
+                        name: "日志巡检".into(),
+                        prompt: "检查 ~/.llama 下最近的错误日志，归纳可能的原因。".into(),
+                        model: "qwen3-8b".into(),
+                        enabled: true,
+                        timing: crate::schedule::Timing {
+                            kind: "cron".into(),
+                            cron: "*/30 9-18 * * 1-5".into(),
+                            ..Default::default()
+                        },
+                        last_run: 0,
+                        last_key: String::new(),
+                        history: Vec::new(),
+                    },
+                    crate::schedule::Schedule {
+                        id: "s3".into(),
+                        name: "每周整理".into(),
+                        prompt: "把本周的会话按主题整理成一份周报。".into(),
+                        model: String::new(),
+                        enabled: false,
+                        timing: crate::schedule::Timing {
+                            kind: "weekly".into(),
+                            weekday: 4,
+                            hour: 18,
+                            minute: 30,
+                            ..Default::default()
+                        },
+                        last_run: 0,
+                        last_key: String::new(),
+                        history: Vec::new(),
+                    },
+                ];
+                if v == "schededit" {
+                    app.sched_editor = Some(SchedEditor::from_schedule(&app.schedules[1]));
                 }
             }
         }
@@ -2981,6 +3108,7 @@ impl App {
                     (Page::Library, "模型库"),
                     (Page::Server, "服务"),
                     (Page::Plugins, "插件"),
+                    (Page::Automations, "自动化"),
                 ] {
                     if pill_toggle(ui, p, label, self.page == pg).clicked() {
                         self.page = pg;
@@ -2992,6 +3120,9 @@ impl App {
                         }
                         if pg == Page::Plugins {
                             self.refresh_plugins();
+                        }
+                        if pg == Page::Automations {
+                            self.schedules = crate::schedule::load();
                         }
                     }
                 }
@@ -3050,6 +3181,13 @@ impl App {
         if ghost_row(ui, p, Icon::Spark, "插件", self.page == Page::Plugins).clicked() {
             self.page = Page::Plugins;
             self.refresh_plugins();
+            if self.narrow_mode {
+                self.sidebar_open = false;
+            }
+        }
+        if ghost_row(ui, p, Icon::List, "自动化", self.page == Page::Automations).clicked() {
+            self.page = Page::Automations;
+            self.schedules = crate::schedule::load();
             if self.narrow_mode {
                 self.sidebar_open = false;
             }
@@ -3800,6 +3938,7 @@ impl App {
             Page::Library => self.library_ui(ui, p),
             Page::Server => self.server_ui(ui, p),
             Page::Plugins => self.plugins_ui(ui, p),
+            Page::Automations => self.automations_ui(ui, p),
         }
     }
 
@@ -6155,6 +6294,578 @@ impl App {
                 }
                 ui.add_space(24.0);
             });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 自动化任务页（DSH 调度的 llmS 版）
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn save_schedules(&mut self, now: f64) -> bool {
+        match crate::schedule::save(&self.schedules) {
+            Ok(()) => true,
+            Err(e) => {
+                self.toast = Some((format!("保存任务失败：{e}"), now + 6.0));
+                false
+            }
+        }
+    }
+
+    fn push_sched_history(&mut self, idx: usize, rec: crate::schedule::RunRec) {
+        if let Some(s) = self.schedules.get_mut(idx) {
+            s.history.push(rec);
+            if s.history.len() > 20 {
+                let cut = s.history.len() - 20;
+                s.history.drain(0..cut);
+            }
+        }
+        let _ = crate::schedule::save(&self.schedules);
+    }
+
+    /// 触发一个任务：新建会话 → 写入提示词 → 走正常发送链路。
+    fn run_schedule(&mut self, idx: usize, key: String, manual: bool) {
+        let Some(s) = self.schedules.get(idx).cloned() else {
+            return;
+        };
+        let model_id = if !s.model.is_empty() && self.models.iter().any(|m| m.id == s.model) {
+            s.model.clone()
+        } else {
+            self.selected
+                .and_then(|i| self.models.get(i).map(|m| m.id.clone()))
+                .or_else(|| self.models.first().map(|m| m.id.clone()))
+                .unwrap_or_default()
+        };
+        let now_ms = crate::schedule::now_ms();
+        let mut rec = crate::schedule::RunRec {
+            at: now_ms,
+            ok: false,
+            note: String::new(),
+        };
+        if model_id.is_empty() {
+            rec.note = "没有可用模型".into();
+            self.push_sched_history(idx, rec);
+            return;
+        }
+        if self.pending.is_some()
+            || self.tool_run_rx.is_some()
+            || self.tool_approval.is_some()
+        {
+            rec.note = "上一轮还在生成，跳过本次".into();
+            self.push_sched_history(idx, rec);
+            return;
+        }
+        let mut c = Conv::new();
+        c.title = s.name.clone();
+        c.model = model_id.clone();
+        c.msgs.push(Msg {
+            from_user: true,
+            text: s.prompt.clone(),
+            reasoning: String::new(),
+            tokens: 0,
+            secs: 0.0,
+            first_secs: 0.0,
+            prompt_tokens: 0,
+            images: Vec::new(),
+            finished_at: 0,
+            started_at: 0,
+            think_started_at: 0,
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            tool_name: String::new(),
+            streaming: false,
+        });
+        self.convs.push(c);
+        self.active = self.convs.len() - 1;
+        self.page = Page::Chat;
+        self.tool_round = 0;
+        self.spawn_request(model_id);
+        rec.ok = true;
+        rec.note = if manual {
+            "手动运行".into()
+        } else {
+            "按计划触发".into()
+        };
+        if let Some(sc) = self.schedules.get_mut(idx) {
+            sc.last_run = now_ms;
+            sc.last_key = key;
+        }
+        self.push_sched_history(idx, rec);
+    }
+
+    /// 每 20 秒检查一次是否有任务到点。
+    fn tick_schedules(&mut self, ui_time: f64) {
+        if ui_time - self.last_sched_tick < 20.0 {
+            return;
+        }
+        self.last_sched_tick = ui_time;
+        if self.pending.is_some() || self.tool_run_rx.is_some() || self.tool_approval.is_some() {
+            return;
+        }
+        let lt = crate::schedule::now_local();
+        let key = lt.key();
+        let due = self.schedules.iter().position(|s| {
+            s.enabled && crate::schedule::due(&s.timing, &lt, &s.last_key, s.last_run)
+        });
+        if let Some(i) = due {
+            self.run_schedule(i, key, false);
+        }
+    }
+
+    fn automations_ui(&mut self, ui: &mut egui::Ui, p: &Pal) {
+        let now = ui.ctx().input(|i| i.time);
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("自动化")
+                        .font(theme::font_sb(26.0))
+                        .color(p.text),
+                );
+                let on = self.schedules.iter().filter(|s| s.enabled).count();
+                ui.label(
+                    RichText::new(format!(
+                        "{} 个任务 · {} 个启用 · 应用运行期间按本机时区调度",
+                        self.schedules.len(),
+                        on
+                    ))
+                    .size(12.0)
+                    .color(p.dim),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pill_button(ui, p, "新建任务").clicked() {
+                    self.sched_editor = Some(SchedEditor::blank());
+                }
+                if pill_button(ui, p, "刷新").clicked() {
+                    self.schedules = crate::schedule::load();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        hint(
+            ui,
+            p,
+            "到点后新建一个会话并自动发送提示词；同一时间只跑一个任务，正在生成时会跳过本次。",
+        );
+        ui.add_space(12.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("schedules")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.schedules.is_empty() {
+                    ui.add_space(26.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("还没有自动化任务")
+                                .font(theme::font_sb(18.0))
+                                .color(p.text),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("比如每天早上让模型总结计划，或每小时巡检一次日志。")
+                                .size(12.0)
+                                .color(p.dim),
+                        );
+                        ui.add_space(14.0);
+                        if pill_button(ui, p, "新建任务").clicked() {
+                            self.sched_editor = Some(SchedEditor::blank());
+                        }
+                    });
+                    ui.add_space(26.0);
+                } else {
+                    let items: Vec<crate::schedule::Schedule> = self.schedules.clone();
+                    for s in items {
+                        let history_open = self.sched_history_open.as_deref() == Some(s.id.as_str());
+                        let mut toggle: Option<bool> = None;
+                        let mut run_now = false;
+                        let mut edit = false;
+                        let mut remove = false;
+                        let mut hist = false;
+                        card(ui, p, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&s.name)
+                                                .font(theme::font_sb(15.0))
+                                                .color(p.text),
+                                        );
+                                        badge(ui, p, &s.timing.describe(), p.info);
+                                        badge(
+                                            ui,
+                                            p,
+                                            if s.enabled { "已启用" } else { "已停用" },
+                                            if s.enabled { p.success } else { p.dim },
+                                        );
+                                        let model = if s.model.is_empty() {
+                                            "当前模型".to_string()
+                                        } else {
+                                            s.model.clone()
+                                        };
+                                        badge(ui, p, &model, p.muted);
+                                    });
+                                    ui.label(
+                                        RichText::new(theme::truncate(&s.prompt, 140))
+                                            .size(11.5)
+                                            .color(p.soft),
+                                    );
+                                    let last = if s.last_run > 0 {
+                                        format!("上次：{}", fmt_stamp(s.last_run))
+                                    } else {
+                                        "从未运行".to_string()
+                                    };
+                                    ui.label(RichText::new(last).size(10.5).color(p.dim));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pill_button(ui, p, "删除").clicked() {
+                                        remove = true;
+                                    }
+                                    let hlabel = if history_open { "收起历史" } else { "历史" };
+                                    if pill_button(ui, p, hlabel).clicked() {
+                                        hist = true;
+                                    }
+                                    if pill_button(ui, p, "编辑").clicked() {
+                                        edit = true;
+                                    }
+                                    if pill_button(ui, p, "立即运行").clicked() {
+                                        run_now = true;
+                                    }
+                                    let label = if s.enabled { "已启用" } else { "已停用" };
+                                    if pill_toggle(ui, p, label, s.enabled).clicked() {
+                                        toggle = Some(!s.enabled);
+                                    }
+                                });
+                            });
+                            if history_open {
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(p.code)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        if s.history.is_empty() {
+                                            ui.label(
+                                                RichText::new("还没有运行记录")
+                                                    .size(11.0)
+                                                    .color(p.dim),
+                                            );
+                                        }
+                                        for r in s.history.iter().rev().take(8) {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {} · {}",
+                                                    fmt_stamp(r.at),
+                                                    r.note,
+                                                    if r.ok { "成功" } else { "未运行" }
+                                                ))
+                                                .size(10.5)
+                                                .family(FontFamily::Monospace)
+                                                .color(if r.ok { p.soft } else { p.warning }),
+                                            );
+                                        }
+                                    });
+                            }
+                        });
+                        let idx = self.schedules.iter().position(|x| x.id == s.id);
+                        if let Some(i) = idx {
+                            if let Some(on) = toggle {
+                                self.schedules[i].enabled = on;
+                                self.save_schedules(now);
+                            }
+                            if run_now {
+                                let key = crate::schedule::now_local().key();
+                                self.run_schedule(i, key, true);
+                            }
+                            if edit {
+                                self.sched_editor = Some(SchedEditor::from_schedule(&s));
+                            }
+                            if remove {
+                                self.schedules.remove(i);
+                                self.save_schedules(now);
+                                if self.sched_history_open.as_deref() == Some(s.id.as_str()) {
+                                    self.sched_history_open = None;
+                                }
+                            }
+                        }
+                        if hist {
+                            self.sched_history_open = if history_open {
+                                None
+                            } else {
+                                Some(s.id.clone())
+                            };
+                        }
+                    }
+                }
+                ui.add_space(24.0);
+            });
+    }
+
+    fn sched_editor_ui(&mut self, ctx: &egui::Context, p: &Pal) {
+        let Some(mut ed) = self.sched_editor.clone() else {
+            return;
+        };
+        let mut action: Option<u8> = None; // 1=保存 2=取消
+        let mut err: Option<String> = None;
+        let title = if ed.original.is_some() {
+            "编辑自动化任务"
+        } else {
+            "新建自动化任务"
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(560.0);
+                egui::Grid::new("sched_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("名称").size(12.0).color(p.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ed.name)
+                                .desired_width(380.0)
+                                .hint_text("例如：每日晨报"),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("提示词").size(12.0).color(p.muted));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ed.prompt)
+                                .desired_width(380.0)
+                                .desired_rows(4)
+                                .hint_text("到点后自动发送给模型的内容"),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("模型").size(12.0).color(p.muted));
+                        egui::ComboBox::from_id_salt("sched_model")
+                            .width(380.0)
+                            .selected_text(if ed.model.is_empty() {
+                                "（使用当前选中）".to_string()
+                            } else {
+                                theme::truncate(&ed.model, 40)
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut ed.model,
+                                    String::new(),
+                                    "（使用当前选中）",
+                                );
+                                for m in &self.models {
+                                    ui.selectable_value(
+                                        &mut ed.model,
+                                        m.id.clone(),
+                                        theme::truncate(&m.id, 46),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(RichText::new("触发").size(12.0).color(p.muted));
+                        egui::ComboBox::from_id_salt("sched_kind")
+                            .width(180.0)
+                            .selected_text(match ed.kind.as_str() {
+                                "every" => "间隔",
+                                "daily" => "每天",
+                                "weekly" => "每周",
+                                "cron" => "cron 表达式",
+                                "once" => "指定时间",
+                                _ => "未设置",
+                            })
+                            .show_ui(ui, |ui| {
+                                for (k, label) in [
+                                    ("every", "间隔"),
+                                    ("daily", "每天"),
+                                    ("weekly", "每周"),
+                                    ("cron", "cron 表达式"),
+                                    ("once", "指定时间"),
+                                ] {
+                                    ui.selectable_value(&mut ed.kind, k.to_string(), label);
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("");
+                        match ed.kind.as_str() {
+                            "every" => {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut ed.minutes)
+                                            .range(1..=1440)
+                                            .suffix(" 分钟"),
+                                    );
+                                    ui.label(
+                                        RichText::new("从上次运行起算")
+                                            .size(11.0)
+                                            .color(p.dim),
+                                    );
+                                });
+                            }
+                            "daily" => {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut ed.hour)
+                                            .range(0..=23)
+                                            .suffix(" 时"),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut ed.minute)
+                                            .range(0..=59)
+                                            .suffix(" 分"),
+                                    );
+                                });
+                            }
+                            "weekly" => {
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt("sched_weekday")
+                                        .width(80.0)
+                                        .selected_text(format!(
+                                            "周{}",
+                                            crate::schedule::WEEKDAYS
+                                                [(ed.weekday as usize).min(6)]
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for (i, w) in
+                                                crate::schedule::WEEKDAYS.iter().enumerate()
+                                            {
+                                                ui.selectable_value(
+                                                    &mut ed.weekday,
+                                                    i as u32,
+                                                    format!("周{w}"),
+                                                );
+                                            }
+                                        });
+                                    ui.add(
+                                        egui::DragValue::new(&mut ed.hour)
+                                            .range(0..=23)
+                                            .suffix(" 时"),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut ed.minute)
+                                            .range(0..=59)
+                                            .suffix(" 分"),
+                                    );
+                                });
+                            }
+                            "cron" => {
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut ed.cron)
+                                            .desired_width(380.0)
+                                            .hint_text("分 时 日 月 周，例如 */30 9-18 * * 1-5"),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "支持 *、a、a-b、*/n、a-b/n 与逗号列表；周：0/7=周日，1=周一",
+                                        )
+                                        .size(10.5)
+                                        .color(p.dim),
+                                    );
+                                });
+                            }
+                            "once" => {
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut ed.at)
+                                            .desired_width(220.0)
+                                            .hint_text("2026-12-01 09:00"),
+                                    );
+                                    ui.label(
+                                        RichText::new("到点运行一次后不再触发")
+                                            .size(10.5)
+                                            .color(p.dim),
+                                    );
+                                });
+                            }
+                            _ => {}
+                        }
+                        ui.end_row();
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if pill_button(ui, p, "保存").clicked() {
+                        action = Some(1);
+                    }
+                    if pill_button(ui, p, "取消").clicked() {
+                        action = Some(2);
+                    }
+                });
+            });
+
+        match action {
+            Some(1) => {
+                let prompt = ed.prompt.trim().to_string();
+                let name = ed.name.trim().to_string();
+                if prompt.is_empty() {
+                    err = Some("提示词不能为空".into());
+                }
+                if ed.kind == "cron" && !crate::schedule::valid_cron(&ed.cron) {
+                    err = Some("cron 表达式不合法（需要 5 段，例如 */30 9-18 * * 1-5）".into());
+                }
+                if ed.kind == "once" && crate::schedule::parse_at(&ed.at).is_none() {
+                    err = Some("指定时间格式应为 YYYY-MM-DD HH:MM".into());
+                }
+                if let Some(e) = err {
+                    self.toast = Some((e, ctx.input(|i| i.time) + 6.0));
+                    self.sched_editor = Some(ed);
+                    return;
+                }
+                let timing = crate::schedule::Timing {
+                    kind: ed.kind.clone(),
+                    minutes: ed.minutes.max(1),
+                    hour: ed.hour.min(23),
+                    minute: ed.minute.min(59),
+                    weekday: ed.weekday.min(6),
+                    cron: ed.cron.trim().to_string(),
+                    at: ed.at.trim().to_string(),
+                };
+                let name = if name.is_empty() {
+                    "未命名任务".to_string()
+                } else {
+                    name
+                };
+                if let Some(id) = &ed.original {
+                    if let Some(s) = self.schedules.iter_mut().find(|s| &s.id == id) {
+                        s.name = name;
+                        s.prompt = prompt;
+                        s.model = ed.model.clone();
+                        s.timing = timing;
+                    }
+                } else {
+                    let id = format!(
+                        "sched-{}-{}",
+                        crate::schedule::now_ms(),
+                        self.schedules.len()
+                    );
+                    self.schedules.push(crate::schedule::Schedule {
+                        id,
+                        name,
+                        prompt,
+                        model: ed.model.clone(),
+                        enabled: true,
+                        timing,
+                        last_run: 0,
+                        last_key: String::new(),
+                        history: Vec::new(),
+                    });
+                }
+                self.sched_editor = None;
+                let now = ctx.input(|i| i.time);
+                if self.save_schedules(now) {
+                    self.toast = Some(("任务已保存".into(), now + 2.5));
+                }
+            }
+            Some(2) => {
+                self.sched_editor = None;
+            }
+            _ => {
+                self.sched_editor = Some(ed);
+            }
+        }
     }
 }
 
@@ -9808,6 +10519,7 @@ impl eframe::App for App {
         self.poll_plugins();
         self.poll_tools();
         self.poll_tool_run(ctx);
+        self.tick_schedules(ctx.input(|i| i.time));
 
         // 截图模式：给验证脚本用。等界面画稳后抓一帧，然后自己退出。
         if let Some(path) = self.shot_path.clone() {
@@ -9982,12 +10694,16 @@ impl eframe::App for App {
         self.settings_page(ctx, &p);
         self.error_panel_ui(ctx, &p);
         self.tool_approval_ui(ctx, &p);
+        self.sched_editor_ui(ctx, &p);
         self.toast_ui(ctx, &p);
         self.preview_ui(ctx, &p);
         self.drop_overlay(ctx, &p);
 
         if self.pending.is_some() || self.tool_run_rx.is_some() || self.tool_approval.is_some() {
             ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        if self.schedules.iter().any(|s| s.enabled) {
+            ctx.request_repaint_after(Duration::from_secs(20));
         }
     }
 }

@@ -23,6 +23,41 @@ Prebuilt single-file Windows x64 binary: [Releases](https://github.com/aorucshie
 
 ![Model download](docs/model_download.png)
 
+## Why llmS
+
+Most local LLM tools choose one shape:
+
+- **Desktop chat apps** (LM Studio, Jan, Cherry Studio): polished UI, but the llama.cpp runtime is fixed by the app and you usually think in terms of one loaded model.
+- **Local runtimes/servers** (Ollama, `llama-server`): a solid endpoint, but little orchestration, no agent workspace, no per-model runtime topology.
+
+llmS is both — **a flexible inference pipeline and a harness in one exe**:
+
+**1. Pipeline branches (multi-line)**
+
+- A *line* is a complete llama.cpp pipeline: executable + arguments (+ optional `serve` subcommand).
+- Register several builds side by side (new architecture support, conservative stable build, experimental flags), bind each model to a line, and llmS routes every request to the right backend.
+- Each line owns its process, port, log file, capability probe (`--help`), health check and restart signature.
+- The topology is data (`lines.json` + `bindings`), not a wrapper around one hard-coded binary.
+
+**2. Engine + harness in one binary**
+
+- Engine: backend process manager, OpenAI-compatible router, model library, LM Studio-style load dialog, log tailing.
+- Harness: streaming chat (reasoning, images, queue), tool calling with approval, plugins (`plugin.json` + JSON-RPC), MCP, automations, workspaces.
+- The same exe is GUI, CLI and server.
+
+**3. Local-first and hackable**
+
+- Plain JSON config under `%USERPROFILE%\.llama\`; no account, no telemetry.
+- Plugin = a directory + `plugin.json`; tools can also come from MCP servers.
+
+| | Desktop chat apps | Local servers | llmS |
+| --- | --- | --- | --- |
+| llama.cpp runtime | fixed by the app | fixed | multiple builds as lines |
+| Model → runtime mapping | manual | usually one server per model | per-model line binding |
+| Agent harness (tools / automation / workspace) | partial | no | built-in |
+| UI + OpenAI endpoint | UI only | endpoint only | both, one exe |
+| Extensibility | app-specific | API only | plugins + MCP |
+
 ## Build
 
 Requires Rust (2021 edition) and a C toolchain (Windows GNU or MSVC).
@@ -130,6 +165,41 @@ Windows x64 单文件版本：[Releases](https://github.com/aorucshiea/llmS/rele
 - **工作区**：项目目录 + 会话归属，侧栏按工作区过滤
 - **服务页**：OpenAI 兼容端点、内置网页界面、后端日志
 - **采样**：完整 llama.cpp 采样与惩罚参数，支持自定义 JSON 覆盖
+
+## 为什么是 llmS
+
+主流方案通常只占一边：
+
+- **桌面聊天应用**（LM Studio、Jan、Cherry Studio）：界面好，但 llama.cpp 运行时由应用固定，通常围绕「当前加载的模型」工作。
+- **本地运行时/服务**（Ollama、`llama-server`）：端点稳定，但缺少编排、没有 Agent 工作台、没有按模型的运行时拓扑。
+
+llmS 两者都做——**一个 exe 同时是灵活的推理管线和工作台（harness）**：
+
+**1. 管线分支（多线路）**
+
+- 一条「线路」就是一条完整的 llama.cpp 管线：可执行文件 + 启动参数（+ 可选 `serve` 子命令）。
+- 可以同时登记多个构建（新架构支持、保守稳定版、实验参数），把每个模型绑定到对应线路，请求自动路由到正确的后端。
+- 每条线路拥有独立进程、端口、日志文件、能力探测（`--help`）、健康检查和重启签名。
+- 拓扑是数据（`lines.json` + `bindings`），不是写死某个二进制的包装器。
+
+**2. 引擎 + 工作台，同一个二进制**
+
+- 引擎：后端进程管理、OpenAI 兼容路由、模型库、LM Studio 风格加载弹窗、日志查看。
+- 工作台：流式聊天（思考/图片/队列）、带审批的工具调用、插件（`plugin.json` + JSON-RPC）、MCP、自动化任务、工作区。
+- 同一个 exe 既是 GUI，也是 CLI，也是服务端。
+
+**3. 本地优先、可折腾**
+
+- 配置就是 `%USERPROFILE%\.llama\` 下的 JSON；无账号、无遥测。
+- 插件 = 一个目录 + `plugin.json`；工具也可以来自 MCP 服务。
+
+| | 桌面聊天应用 | 本地运行时/服务 | llmS |
+| --- | --- | --- | --- |
+| llama.cpp 运行时 | 由应用固定 | 固定 | 多构建作为线路并存 |
+| 模型 → 运行时映射 | 手动 | 通常一个模型一个服务 | 按模型绑定线路 |
+| Agent 工作台（工具/自动化/工作区） | 部分 | 无 | 内置 |
+| 界面 + OpenAI 端点 | 只有界面 | 只有端点 | 同时具备，单 exe |
+| 扩展方式 | 应用私有 | 仅 API | 插件 + MCP |
 
 ## 构建
 

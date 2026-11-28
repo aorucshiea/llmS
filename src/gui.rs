@@ -641,6 +641,12 @@ pub struct App {
     current_ws: String,
     /// 模型下载弹窗
     model_dl: Option<ModelDownload>,
+    /// 检查更新
+    update_rx: Option<Receiver<Result<crate::update::Release, String>>>,
+    update_info: Option<crate::update::Release>,
+    update_msg: Option<(bool, String)>,
+    update_dl: Option<ActiveDownload>,
+    update_ready: Option<PathBuf>,
     // 无界面截图模式（用于验证）
     shot_path: Option<String>,
     shot_frames: u32,
@@ -1122,6 +1128,11 @@ impl App {
             workspaces: crate::workspace::load(),
             current_ws: String::new(),
             model_dl: None,
+            update_rx: None,
+            update_info: None,
+            update_msg: None,
+            update_dl: None,
+            update_ready: None,
             shot_path: std::env::var("LLAMALINE_SHOT").ok(),
             shot_frames: 0,
             shot_taken: false,
@@ -7588,6 +7599,289 @@ impl App {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 检查更新 / 自动更新
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn start_update_check(&mut self) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::update::check_latest());
+        });
+        self.update_rx = Some(rx);
+        self.update_info = None;
+        self.update_ready = None;
+        self.update_msg = Some((true, "正在检查更新…".into()));
+    }
+
+    fn poll_update(&mut self) {
+        let mut got: Option<Result<crate::update::Release, String>> = None;
+        if let Some(rx) = self.update_rx.take() {
+            match rx.try_recv() {
+                Ok(r) => got = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.update_rx = Some(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_msg = Some((false, "检查更新线程异常退出".into()));
+                }
+            }
+        }
+        if let Some(r) = got {
+            match r {
+                Ok(info) => {
+                    let newer =
+                        crate::update::is_newer(env!("CARGO_PKG_VERSION"), &info.tag);
+                    self.update_msg = Some((
+                        true,
+                        if newer {
+                            format!("发现新版本 {}（当前 v{}）", info.tag, env!("CARGO_PKG_VERSION"))
+                        } else {
+                            format!("已是最新版本（v{}）", env!("CARGO_PKG_VERSION"))
+                        },
+                    ));
+                    self.update_info = Some(info);
+                }
+                Err(e) => {
+                    self.update_msg = Some((false, format!("检查更新失败：{e}")));
+                }
+            }
+        }
+
+        let mut done: Option<Result<PathBuf, String>> = None;
+        if let Some(dl) = self.update_dl.as_mut() {
+            match dl.child.try_wait() {
+                Ok(Some(st)) => {
+                    if st.success() {
+                        let _ = std::fs::rename(&dl.part, &dl.dest);
+                        done = Some(Ok(dl.dest.clone()));
+                    } else {
+                        let _ = std::fs::remove_file(&dl.part);
+                        done = Some(Err(format!(
+                            "更新下载失败（curl 退出码 {}）",
+                            st.code().unwrap_or(-1)
+                        )));
+                    }
+                    self.update_dl = None;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.update_dl = None;
+                    done = Some(Err(format!("更新下载进程异常：{e}")));
+                }
+            }
+        }
+        if let Some(r) = done {
+            match r {
+                Ok(p) => {
+                    self.update_ready = Some(p.clone());
+                    self.update_msg = Some((true, format!("更新已下载：{}", p.display())));
+                }
+                Err(e) => self.update_msg = Some((false, e)),
+            }
+        }
+    }
+
+    fn start_update_download(&mut self) {
+        if self.update_dl.is_some() {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            self.update_msg = Some((false, "还没有检查到可用更新".into()));
+            return;
+        };
+        let Some(url) = info.asset_url.clone() else {
+            self.update_msg = Some((false, "这个版本没有可下载的 exe 资产".into()));
+            return;
+        };
+        let name = info
+            .asset_name
+            .clone()
+            .unwrap_or_else(|| format!("llmS-{}-windows-x64.exe", info.tag));
+        let dir = crate::config::home().join("updates");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.update_msg = Some((false, format!("创建更新目录失败：{e}")));
+            return;
+        }
+        let dest = crate::download::unique_path(&dir, &name);
+        let part = dir.join(format!("{name}.part"));
+        match crate::download::spawn_download(&url, &part) {
+            Ok(child) => {
+                self.update_dl = Some(ActiveDownload {
+                    dest,
+                    part,
+                    child,
+                    total: info.asset_size,
+                    started: std::time::Instant::now(),
+                });
+                self.update_msg = Some((true, "正在下载更新…".into()));
+            }
+            Err(e) => self.update_msg = Some((false, e)),
+        }
+    }
+
+    fn cancel_update_download(&mut self) {
+        if let Some(mut dl) = self.update_dl.take() {
+            let _ = dl.child.kill();
+            let _ = dl.child.wait();
+            let _ = std::fs::remove_file(&dl.part);
+            self.update_msg = Some((true, "已取消更新下载".into()));
+        }
+    }
+
+    /// 用批处理在进程退出后替换 exe 并重启。
+    fn apply_update(&mut self) {
+        let Some(new) = self.update_ready.clone() else {
+            self.update_msg = Some((false, "还没有下载好更新".into()));
+            return;
+        };
+        let cur = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.update_msg = Some((false, format!("拿不到当前程序路径：{e}")));
+                return;
+            }
+        };
+        let dir = new.parent().unwrap_or(std::path::Path::new("."));
+        let bat = dir.join("apply-update.bat");
+        let script = format!(
+            "@echo off\r\nfor /l %%i in (1,1,30) do (\r\n  copy /y \"{}\" \"{}\" >nul 2>nul && goto done\r\n  timeout /t 1 /nobreak >nul\r\n)\r\n:done\r\nstart \"\" \"{}\"\r\ndel \"%~f0\"\r\n",
+            new.display(),
+            cur.display(),
+            cur.display()
+        );
+        if let Err(e) = std::fs::write(&bat, script) {
+            self.update_msg = Some((false, format!("写入更新脚本失败：{e}")));
+            return;
+        }
+        match std::process::Command::new("cmd")
+            .args(["/c", "start", "", "/min"])
+            .arg(&bat)
+            .spawn()
+        {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                self.update_msg = Some((false, format!("启动更新脚本失败：{e}")));
+            }
+        }
+    }
+
+    fn update_ui(&mut self, ui: &mut egui::Ui, p: &Pal) {
+        let newer = self
+            .update_info
+            .as_ref()
+            .map(|i| crate::update::is_newer(env!("CARGO_PKG_VERSION"), &i.tag))
+            .unwrap_or(false);
+        let ready = self.update_ready.clone();
+        let has_asset = self
+            .update_info
+            .as_ref()
+            .map(|i| i.asset_url.is_some())
+            .unwrap_or(false);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("当前版本 v{}", env!("CARGO_PKG_VERSION")))
+                    .size(13.0)
+                    .color(p.text),
+            );
+            if pill_button(ui, p, "检查更新").clicked() {
+                self.start_update_check();
+            }
+            if newer && ready.is_none() && self.update_dl.is_none() && has_asset {
+                if pill_button(ui, p, "下载更新").clicked() {
+                    self.start_update_download();
+                }
+            }
+            if let Some(info) = &self.update_info {
+                if !info.page.is_empty() && pill_button(ui, p, "打开发布页").clicked() {
+                    open_url(&info.page);
+                }
+            }
+        });
+
+        if let Some((ok, msg)) = &self.update_msg {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(msg)
+                    .size(11.5)
+                    .color(if *ok { p.muted } else { p.danger }),
+            );
+        }
+
+        if let Some(dl) = &self.update_dl {
+            let got = std::fs::metadata(&dl.part).map(|m| m.len()).unwrap_or(0);
+            let frac = if dl.total > 0 {
+                (got as f32 / dl.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let text = format!(
+                "{} / {}",
+                crate::download::human(got),
+                crate::download::human(dl.total)
+            );
+            let mut cancel = false;
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(360.0)
+                        .text(text),
+                );
+                if pill_button(ui, p, "取消").clicked() {
+                    cancel = true;
+                }
+            });
+            if cancel {
+                self.cancel_update_download();
+            }
+        }
+
+        if let Some(path) = ready {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if pill_button(ui, p, "立即更新并重启").clicked() {
+                    self.apply_update();
+                }
+                if pill_button(ui, p, "打开所在目录").clicked() {
+                    if let Some(d) = path.parent() {
+                        reveal(&d.display().to_string());
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(format!("已下载：{}", path.display()))
+                    .size(10.5)
+                    .color(p.dim),
+            );
+        }
+
+        if newer {
+            if let Some(info) = &self.update_info {
+                ui.add_space(6.0);
+                if !info.body.trim().is_empty() {
+                    egui::Frame::new()
+                        .fill(p.code)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(theme::truncate(&info.body, 600))
+                                        .size(11.0)
+                                        .family(FontFamily::Monospace)
+                                        .color(p.soft),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+            }
+        }
+    }
+}
+
 fn open_url(url: &str) {
     #[cfg(windows)]
     {
@@ -9250,6 +9544,7 @@ impl App {
                 hint(ui, p, "本地多线路 llama.cpp 聊天客户端。");
                 ui.add_space(16.0);
                 let rows = [
+                    ("版本", format!("v{}", env!("CARGO_PKG_VERSION"))),
                     ("端点", format!("http://127.0.0.1:{}/v1", self.port)),
                     ("线路", format!("{} 条", self.cfg.lines.len())),
                     ("模型", format!("{} 个", self.models.len())),
@@ -9264,6 +9559,9 @@ impl App {
                     });
                     ui.add_space(6.0);
                 }
+                ui.add_space(16.0);
+                section(ui, p, "版本更新");
+                self.update_ui(ui, p);
                 ui.add_space(16.0);
                 hint(ui, p, "数据只在本机流转；不上传、不注册、不统计。");
             }
@@ -11239,6 +11537,7 @@ impl eframe::App for App {
         self.poll_tools();
         self.poll_tool_run(ctx);
         self.poll_model_download();
+        self.poll_update();
         self.tick_schedules(ctx.input(|i| i.time));
 
         // 截图模式：给验证脚本用。等界面画稳后抓一帧，然后自己退出。
@@ -11432,6 +11731,9 @@ impl eframe::App for App {
             .map(|d| d.dl.is_some() || d.search_rx.is_some() || d.files_rx.is_some())
             .unwrap_or(false)
         {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if self.update_rx.is_some() || self.update_dl.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }

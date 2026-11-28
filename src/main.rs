@@ -14,6 +14,7 @@ mod server;
 mod theme;
 mod tool;
 mod ui;
+mod update;
 mod workspace;
 
 use config::Config;

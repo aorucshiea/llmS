@@ -1,6 +1,6 @@
 [package]
 name = "llmS"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "多线路 llama.cpp 管理器与路由器"
 

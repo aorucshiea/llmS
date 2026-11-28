@@ -114,6 +114,8 @@ struct Conv {
     title: String,
     model: String,
     #[serde(default)]
+    workspace_id: String,
+    #[serde(default)]
     updated: u64,
     msgs: Vec<Msg>,
 }
@@ -127,6 +129,7 @@ impl Conv {
             id: format!("{}-{:09}", now.as_millis(), now.subsec_nanos()),
             title: "新对话".into(),
             model: String::new(),
+            workspace_id: String::new(),
             updated: 0,
             msgs: Vec::new(),
         }
@@ -367,6 +370,7 @@ enum Page {
     Server,
     Plugins,
     Automations,
+    Workspaces,
 }
 
 /// 自动化任务编辑器
@@ -604,6 +608,10 @@ pub struct App {
     sched_history_open: Option<String>,
     /// 上次调度检查的 UI 时间
     last_sched_tick: f64,
+    /// 工作区（项目目录 + 会话归属）
+    workspaces: Vec<crate::workspace::Workspace>,
+    /// 当前工作区 id，空 = 全部会话
+    current_ws: String,
     // 无界面截图模式（用于验证）
     shot_path: Option<String>,
     shot_frames: u32,
@@ -966,6 +974,7 @@ impl App {
                 "server" => page = Page::Server,
                 "plugins" => page = Page::Plugins,
                 "sched" | "schededit" => page = Page::Automations,
+                "ws" => page = Page::Workspaces,
                 "params" => page = Page::Library,
                 "stats" => stats_open = true,
                 // 截图验证：模拟点击第 3 轮（消息序号 4）跳转
@@ -1080,6 +1089,8 @@ impl App {
             sched_editor: None,
             sched_history_open: None,
             last_sched_tick: 0.0,
+            workspaces: crate::workspace::load(),
+            current_ws: String::new(),
             shot_path: std::env::var("LLAMALINE_SHOT").ok(),
             shot_frames: 0,
             shot_taken: false,
@@ -1307,6 +1318,22 @@ impl App {
                     app.sched_editor = Some(SchedEditor::from_schedule(&app.schedules[1]));
                 }
             }
+        }
+        // 截图验证：工作区页
+        if std::env::var("LLAMALINE_SHOT_PAGE").ok().as_deref() == Some("ws") {
+            app.workspaces = vec![
+                crate::workspace::Workspace {
+                    id: "w1".into(),
+                    name: "llamaline".into(),
+                    path: "C:\\src\\llamaline".into(),
+                },
+                crate::workspace::Workspace {
+                    id: "w2".into(),
+                    name: "docs".into(),
+                    path: "C:\\Users\\zcxzx\\Documents".into(),
+                },
+            ];
+            app.current_ws = "w1".into();
         }
         // 截图验证：模拟点击第 3 轮（消息序号 4）跳转
         if let Some(i) = jump_probe {
@@ -1660,6 +1687,7 @@ impl App {
             .unwrap_or_default();
         let mut c = Conv::new();
         c.model = model;
+        c.workspace_id = self.current_ws.clone();
         c.updated = theme::now_ms();
         self.convs.insert(0, c);
         self.active = 0;
@@ -3109,6 +3137,7 @@ impl App {
                     (Page::Server, "服务"),
                     (Page::Plugins, "插件"),
                     (Page::Automations, "自动化"),
+                    (Page::Workspaces, "工作区"),
                 ] {
                     if pill_toggle(ui, p, label, self.page == pg).clicked() {
                         self.page = pg;
@@ -3123,6 +3152,9 @@ impl App {
                         }
                         if pg == Page::Automations {
                             self.schedules = crate::schedule::load();
+                        }
+                        if pg == Page::Workspaces {
+                            self.workspaces = crate::workspace::load();
                         }
                     }
                 }
@@ -3192,9 +3224,40 @@ impl App {
                 self.sidebar_open = false;
             }
         }
+        if ghost_row(ui, p, Icon::Folder, "工作区", self.page == Page::Workspaces).clicked() {
+            self.page = Page::Workspaces;
+            self.workspaces = crate::workspace::load();
+            if self.narrow_mode {
+                self.sidebar_open = false;
+            }
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
+
+        // 当前工作区：只影响会话过滤，点击进入工作区页
+        let ws_name = if self.current_ws.is_empty() {
+            "全部".to_string()
+        } else {
+            self.workspaces
+                .iter()
+                .find(|w| w.id == self.current_ws)
+                .map(|w| w.title().to_string())
+                .unwrap_or_else(|| "全部".into())
+        };
+        let ws_resp = ui.add(
+            egui::Label::new(
+                RichText::new(format!("工作区 · {ws_name}"))
+                    .size(11.5)
+                    .color(p.muted),
+            )
+            .sense(Sense::click()),
+        );
+        if ws_resp.clicked() {
+            self.page = Page::Workspaces;
+            self.workspaces = crate::workspace::load();
+        }
+        ws_resp.on_hover_text("管理项目工作区与会话归属");
 
         // 模型区块：模型即分组，组内挂这个模型的会话
         ui.horizontal(|ui| {
@@ -3345,6 +3408,10 @@ impl App {
                     .iter()
                     .any(|m| m.text.to_lowercase().contains(&q));
             if !match_q {
+                continue;
+            }
+            // 工作区过滤：只显示归属当前工作区的会话
+            if !self.current_ws.is_empty() && c.workspace_id != self.current_ws {
                 continue;
             }
             let ss = SSession {
@@ -3939,6 +4006,7 @@ impl App {
             Page::Server => self.server_ui(ui, p),
             Page::Plugins => self.plugins_ui(ui, p),
             Page::Automations => self.automations_ui(ui, p),
+            Page::Workspaces => self.workspaces_ui(ui, p),
         }
     }
 
@@ -6358,6 +6426,7 @@ impl App {
         let mut c = Conv::new();
         c.title = s.name.clone();
         c.model = model_id.clone();
+        c.workspace_id = self.current_ws.clone();
         c.msgs.push(Msg {
             from_user: true,
             text: s.prompt.clone(),
@@ -6866,6 +6935,178 @@ impl App {
                 self.sched_editor = Some(ed);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 工作区页
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn add_workspace(&mut self, now: f64) {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("选择项目目录作为工作区")
+            .pick_folder()
+        else {
+            return;
+        };
+        match crate::workspace::add(&mut self.workspaces, &dir) {
+            Ok(w) => {
+                if let Err(e) = crate::workspace::save(&self.workspaces) {
+                    self.toast = Some((format!("保存工作区失败：{e}"), now + 6.0));
+                } else {
+                    self.current_ws = w.id.clone();
+                    self.toast = Some((format!("已进入工作区：{}", w.title()), now + 3.0));
+                }
+            }
+            Err(e) => self.toast = Some((e, now + 4.0)),
+        }
+    }
+
+    fn workspaces_ui(&mut self, ui: &mut egui::Ui, p: &Pal) {
+        let now = ui.ctx().input(|i| i.time);
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("工作区")
+                        .font(theme::font_sb(26.0))
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} 个工作区 · 会话按项目目录归属",
+                        self.workspaces.len()
+                    ))
+                    .size(12.0)
+                    .color(p.dim),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pill_button(ui, p, "添加工作区…").clicked() {
+                    self.add_workspace(now);
+                }
+                if pill_button(ui, p, "全部会话").clicked() {
+                    self.current_ws.clear();
+                    self.toast = Some(("侧栏显示全部会话".into(), now + 2.0));
+                }
+                if pill_button(ui, p, "刷新").clicked() {
+                    self.workspaces = crate::workspace::load();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        hint(
+            ui,
+            p,
+            "工作区 = 项目目录 + 归属它的会话。进入某个工作区后，新会话自动归属它，侧栏只显示它的会话。",
+        );
+        ui.add_space(12.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("workspaces")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.workspaces.is_empty() {
+                    ui.add_space(26.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("还没有工作区")
+                                .font(theme::font_sb(18.0))
+                                .color(p.text),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("把一个项目目录加进来，之后的会话就有归属了。")
+                                .size(12.0)
+                                .color(p.dim),
+                        );
+                        ui.add_space(14.0);
+                        if pill_button(ui, p, "添加工作区…").clicked() {
+                            self.add_workspace(now);
+                        }
+                    });
+                    ui.add_space(26.0);
+                } else {
+                    let items = self.workspaces.clone();
+                    for w in items {
+                        let count = self
+                            .convs
+                            .iter()
+                            .filter(|c| c.workspace_id == w.id)
+                            .count();
+                        let current = self.current_ws == w.id;
+                        let mut enter = false;
+                        let mut open = false;
+                        let mut remove = false;
+                        card(ui, p, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(w.title())
+                                                .font(theme::font_sb(15.0))
+                                                .color(p.text),
+                                        );
+                                        if current {
+                                            badge(ui, p, "当前", p.success);
+                                        }
+                                        badge(ui, p, &format!("{count} 个会话"), p.info);
+                                    });
+                                    ui.label(
+                                        RichText::new(&w.path)
+                                            .size(10.5)
+                                            .family(FontFamily::Monospace)
+                                            .color(p.dim),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pill_button(ui, p, "移除").clicked() {
+                                        remove = true;
+                                    }
+                                    if ghost_icon(ui, p, Icon::External, "打开目录").clicked() {
+                                        open = true;
+                                    }
+                                    if pill_button(ui, p, "进入").clicked() {
+                                        enter = true;
+                                    }
+                                });
+                            });
+                        });
+                        if enter {
+                            self.current_ws = w.id.clone();
+                            self.page = Page::Chat;
+                            self.toast = Some((format!("已进入工作区：{}", w.title()), now + 2.5));
+                        }
+                        if open {
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(&w.path)
+                                .spawn();
+                        }
+                        if remove {
+                            self.workspaces.retain(|x| x.id != w.id);
+                            if self.current_ws == w.id {
+                                self.current_ws.clear();
+                            }
+                            for c in self.convs.iter_mut() {
+                                if c.workspace_id == w.id {
+                                    c.workspace_id.clear();
+                                }
+                            }
+                            match crate::workspace::save(&self.workspaces) {
+                                Ok(()) => {
+                                    self.toast = Some(("工作区已移除，会话保留".into(), now + 3.0))
+                                }
+                                Err(e) => {
+                                    self.toast =
+                                        Some((format!("保存工作区失败：{e}"), now + 6.0))
+                                }
+                            }
+                        }
+                    }
+                }
+                ui.add_space(24.0);
+            });
     }
 }
 

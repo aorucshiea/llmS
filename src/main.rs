@@ -13,6 +13,7 @@ mod server;
 mod theme;
 mod tool;
 mod ui;
+mod workspace;
 
 use config::Config;
 use runner::Launcher;
